@@ -626,6 +626,22 @@
     const N = ORDER.length;
     const FORMS = ["liquid", "organic", "geometric", "glitch"];
 
+    // Shared by the scene and the paper bake.
+    const NOISE = `float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),
+             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+}
+
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++) { v += a * noise(p); p = p * 2.02 + 17.0; a *= 0.5; }
+  return v;
+}`;
+
     const FRAG = `#version 300 es
 precision highp float;
 out vec4 outColor;
@@ -676,23 +692,12 @@ uniform float u_pick;      // 1 = write what each pixel shows, for tap picking
 uniform float u_mix;       // 0 = held picture, 1 = incoming picture
 uniform float u_heldTex;   // 1 when the held picture is a framebuffer still
 uniform sampler2D u_held;
+uniform float u_paperTex;  // 1 when the paper grain is baked
+uniform highp sampler2D u_paper;
 
 const float PI = 3.14159265;
 
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),
-             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
-}
-
-float fbm(vec2 p) {
-  float v = 0.0, a = 0.5;
-  for (int i = 0; i < 5; i++) { v += a * noise(p); p = p * 2.02 + 17.0; a *= 0.5; }
-  return v;
-}
+${NOISE}
 
 // Mirror-fold x into 0..1 so bands never wrap with a seam. Scaling the cosine
 // just under 1 rounds off the fold points, which would otherwise be hard creases.
@@ -875,7 +880,8 @@ vec3 paint(int set, vec2 uv, vec2 p, float t) {
   col += glow * (light * exp(-r2 / 0.02) * 0.9 + bloom * exp(-r2 / 0.25) * 0.35);
 
   // Paper: static granulation that doesn't flicker, scaled by texture.
-  float paper = fbm(gl_FragCoord.xy * 0.35) - 0.5;
+  float paper = (u_paperTex > 0.5 ? texelFetch(u_paper, ivec2(gl_FragCoord.xy), 0).r
+                                  : fbm(gl_FragCoord.xy * 0.35)) - 0.5;
   col *= 1.0 + paper * mix(0.06, 0.28, texAmt);
   return col;
 }
@@ -929,6 +935,13 @@ void main() {
     const VERT = `#version 300 es
 in vec2 a_pos;
 void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+
+    // The paper grain depends only on the pixel, so it is drawn once per size.
+    const PAPER_FRAG = `#version 300 es
+precision highp float;
+out vec4 outColor;
+${NOISE}
+void main() { outColor = vec4(fbm(gl_FragCoord.xy * 0.35), 0.0, 0.0, 1.0); }`;
 
     function createShader() {
       const canvas = document.getElementById("gl");
@@ -1011,6 +1024,47 @@ void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
       let texW = 0;
       let texH = 0;
 
+      // Paper grain lives on unit 1; unit 0 stays active for the held still.
+      // Without float render targets the shader keeps computing it per pixel.
+      const floatTarget = gl.getExtension("EXT_color_buffer_float");
+      const paperProg = gl.createProgram();
+      gl.attachShader(paperProg, compile(gl.VERTEX_SHADER, VERT));
+      gl.attachShader(paperProg, compile(gl.FRAGMENT_SHADER, PAPER_FRAG));
+      gl.bindAttribLocation(paperProg, loc, "a_pos");
+      gl.linkProgram(paperProg);
+      if (!gl.getProgramParameter(paperProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(paperProg));
+      gl.uniform1i(u("u_paper"), 1);
+      const paperLoc = u("u_paperTex");
+      const paperTex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, paperTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.activeTexture(gl.TEXTURE0);
+      const paperFbo = gl.createFramebuffer();
+      let paperW = 0;
+      let paperH = 0;
+
+      // Expects the viewport to be w by h already.
+      function bakePaper(w, h) {
+        if (!floatTarget || w < 1 || h < 1 || (w === paperW && h === paperH)) return;
+        paperW = w;
+        paperH = h; // recorded even on failure, so it isn't retried every frame
+        gl.activeTexture(gl.TEXTURE1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, w, h, 0, gl.RED, gl.FLOAT, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, paperFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, paperTex, 0);
+        const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        if (ok) {
+          gl.useProgram(paperProg);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.useProgram(prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1f(paperLoc, ok ? 1 : 0);
+      }
+
       // The canvas backing store is separate from its on-screen size (the
       // browser upscales it), so it can be smaller than the screen. The
       // governor picks `scale` from measured frame times; MAX_PIXELS covers a
@@ -1033,6 +1087,7 @@ void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
         }
         gl.viewport(0, 0, w, h);
         gl.uniform2f(U.res, w, h);
+        bakePaper(w, h);
       }
 
       const linear3 = new Float32Array(3);
